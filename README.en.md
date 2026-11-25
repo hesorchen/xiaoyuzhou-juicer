@@ -1,8 +1,8 @@
 # 🥤 xiaoyuzhou-juicer
 
-> Turn a Xiaoyuzhou (小宇宙 FM) podcast episode link into a readable transcript + official chapters + guest background + a structured, decision-ready summary.
+> Turn a Xiaoyuzhou (小宇宙 FM) podcast episode link into a readable transcript + a structured, decision-ready summary.
 
-[中文 README](README.md)（更完整，含真实样例截图）
+[中文 README](README.md)（更完整）· [Sample output](docs/demo/README.md)
 
 A bring-your-own-token tool to fetch & structure transcripts of your own Xiaoyuzhou podcast episodes for personal, offline study. Ships code only — never bundles credentials or any podcast content.
 
@@ -28,7 +28,7 @@ A bring-your-own-token tool to fetch & structure transcripts of your own Xiaoyuz
 | Discovery feed (charts + editor picks + for-you) | ✅ |
 | Keyword search (episodes / podcasts) | ✅ |
 | Subscriptions + latest-episode inbox | ✅ |
-| Speaker labeling, guest background enrichment, structured summary (TL;DR / decision card / chapter timeline / must-listen rating / quotes / references / takeaways) | done by AI (Claude Code skill) |
+| Speaker labeling, guest profile, structured summary (overview / should-I-listen table / chapter table with must-listen rating / chapter notes / guest quotes / takeaways / references / open questions / comments vs. episode) | done by AI (skill) |
 
 ## Quick start
 
@@ -59,14 +59,14 @@ Fetched files are cached under `~/.cache/xiaoyuzhou-juicer/<EID>/` (XDG-complian
 
 ## Getting a token
 
-The `x-jike-access-token` lives ~2 hours; the paired `x-jike-refresh-token` is long-lived. This tool stores the **refresh token**, auto-renews the access token on every run, and writes the rotated refresh token back — configure once.
+The `x-jike-access-token` lives ~2 hours; the paired `x-jike-refresh-token` is long-lived. This tool stores the **refresh token**, reuses a cached access token while it works, force-refreshes once when the cached token is rejected (401), and writes the newly issued refresh token back — configure once.
 
-1. Log in at https://www.xiaoyuzhoufm.com (scan QR with the app).
+1. Open https://www.xiaoyuzhoufm.com and click the login entry, then scan the QR code with the app. (The creator site `podcaster.xiaoyuzhoufm.com` uses a different API and does not expose this token.)
 2. DevTools (F12) → Network → reload → click any **200** request to `web-api.xiaoyuzhoufm.com`.
 3. Copy the value of the **`x-jike-refresh-token`** request header.
 4. Save to `config/token.txt` (gitignored), or `export XYZ_REFRESH_TOKEN="..."`.
 
-## As a Claude Code skill
+## As an AI skill
 
 ```bash
 git clone https://github.com/hesorchen/xiaoyuzhou-juicer ~/.claude/skills/xiaoyuzhou-juicer
@@ -74,9 +74,9 @@ git clone https://github.com/hesorchen/xiaoyuzhou-juicer ~/.claude/skills/xiaoyu
 
 Then paste an episode link in a conversation. The skill first asks you to choose `quick`, `full`, `transcript`, or `deep`, then follows a deterministic workflow: fetch → scaffold → enrich and summarize → archive → validate.
 
-Use `scripts/xyz_validate.py` to check the exact title, section order, source engagement numbers, timestamps, transcript quotes, and comment authors. Archive defaults can be stored in `config/archive.ini` using the included example.
+Use `scripts/xyz_validate.py` to check the exact title, section order, source engagement numbers, timestamps, transcript quotes (including whether each quote's timestamp matches its transcript segment), and comment authors. Archive defaults can be stored in `config/archive.ini` using the included example.
 
-For local development, change the source repository first and then run `scripts/install_skill.py --target <skill-dir>`; it synchronizes runtime files without overwriting tokens or private archive configuration. Add `--check` in CI or release checks to detect drift.
+For local development, change the source repository first and then run `scripts/install_skill.py --target <skill-dir>`; it synchronizes runtime files without overwriting tokens, private archive configuration, or machine-specific notes in `config/local.md` (read first by `SKILL.md`, gitignored). Add `--check` in CI or release checks to detect drift.
 
 ## Known limitations
 
@@ -84,6 +84,7 @@ For local development, change the source repository first and then run `scripts/
 - The transcript CDN enforces a User-Agent allowlist; the script ships a working app UA (`UA_APP`) and handles gzip/deflate responses, but platform changes may still require updates.
 - Refresh-token rotation is guarded by a process lock and atomic writes; short-lived access tokens are cached locally to make concurrent account-level commands safe.
 - Charts expose only Top 3 per list by platform design; use `--search` for specific topics.
+- The scripts use stdlib `urllib`, which honours `https_proxy` / `http_proxy`; set a proxy first if direct access fails.
 
 ## License
 

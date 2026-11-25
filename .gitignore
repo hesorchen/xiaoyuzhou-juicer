@@ -2,6 +2,7 @@
 config/token.txt
 config/*.token
 config/archive.ini
+config/local.md
 .env
 *.token
 

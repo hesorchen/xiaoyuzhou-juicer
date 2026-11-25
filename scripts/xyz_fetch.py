@@ -249,13 +249,14 @@ def html_to_text(h):
 
 def extract_chapters(shownotes_text):
     """从 shownotes 纯文本里抽出 (时间戳, 标题) 章节。
-    兼容两种排版：
+    兼容以下排版：
         '00:02:41 标题'        （同一行）
         '00:02:41\n标题'       （时间戳与标题分行）
+        '[02:41] 标题'         （时间戳带方括号/全角括号）
     """
     lines = [ln.strip() for ln in shownotes_text.split("\n") if ln.strip()]
     chapters = []
-    ts_re = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?)")
+    ts_re = re.compile(r"^[\[【(（]?(\d{1,2}:\d{2}(?::\d{2})?)[\]】)）]?")
     for i, line in enumerate(lines):
         m = ts_re.match(line)
         if not m:
@@ -358,27 +359,34 @@ def fetch_meta(eid):
         "media_id": media_id,
         "audio_url": audio,
         "chapters": [{"ts": c[0], "title": c[1]} for c in chapters],
-        # 热度信号（SSR 免 token）：进「决策卡」的客观参考
+        # 热度信号（SSR 免 token）：进「要不要听」的客观参考
         "stats": stats,
         "snapshot": snapshot,
         "_shownotes_text": shownotes_text,
     }
 
 
+class RefreshFailed(RuntimeError):
+    """refresh token 续期失败（多为 refresh token 已失效）。"""
+
+
 def refresh_access_token(refresh_token, timeout=30):
     """用长效 refresh token 换一枚新的 access token。
     返回 (new_access_token, new_refresh_token)；小宇宙会轮换 refresh token，
-    新的那枚必须存回去，否则下次续期会失败。"""
+    新的那枚要存回去，后续续期以新值为准。"""
     req = urllib.request.Request(
         REFRESH_URL, data=b"",
         headers=app_headers({"x-jike-refresh-token": refresh_token}),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        new_access = r.headers.get("x-jike-access-token")
-        new_refresh = r.headers.get("x-jike-refresh-token")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            new_access = r.headers.get("x-jike-access-token")
+            new_refresh = r.headers.get("x-jike-refresh-token")
+    except urllib.error.HTTPError as e:
+        raise RefreshFailed(f"续期接口 HTTP {e.code}") from e
     if not new_access:
-        raise RuntimeError("续期失败：响应未返回 x-jike-access-token（refresh token 可能已失效）")
+        raise RefreshFailed("续期失败：响应未返回 x-jike-access-token（refresh token 可能已失效）")
     return new_access, (new_refresh or refresh_token)
 
 
@@ -655,8 +663,9 @@ def load_credential(args):
     return None, None, None
 
 
-def resolve_access_token(args):
-    """拿到可用的 access token；若给的是 refresh token 则自动续期并回存。"""
+def resolve_access_token(args, force_refresh=False):
+    """拿到可用的 access token；若给的是 refresh token 则自动续期并回存。
+    force_refresh=True 时跳过本地 access token 缓存（缓存的 token 被服务端拒绝时用）。"""
     kind, val, src = load_credential(args)
     if not val:
         return None
@@ -669,7 +678,7 @@ def resolve_access_token(args):
     # Rotation must be read-refresh-written under one lock. Re-read after locking
     # because another process may have already rotated the token while we waited.
     with credential_lock(src):
-        cached = load_cached_access(src)
+        cached = None if force_refresh else load_cached_access(src)
         if cached:
             eprint("→ 复用本地缓存的 access token")
             return cached
@@ -682,6 +691,22 @@ def resolve_access_token(args):
             eprint(f"  已原子轮换并回存新的 refresh token 到 {src}")
         save_cached_access(src, new_access)
         return new_access
+
+
+def with_token(args, call):
+    """用 access token 执行 call(token)。缓存的 token 被拒（401）时强制续期并重试一次。
+    返回 (结果, token)；没有凭证时返回 (None, None)。"""
+    token = resolve_access_token(args)
+    if not token:
+        return None, None
+    try:
+        return call(token), token
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            raise
+    eprint("→ access token 被拒（401），强制续期后重试…")
+    token = resolve_access_token(args, force_refresh=True)
+    return call(token), token
 
 
 def main():
@@ -716,33 +741,45 @@ def main():
 
     # ---- 账户级模式（不依赖某条单集，需 token）----
     if args.discover or args.subscriptions or args.inbox or args.search:
+        def run_account(token):
+            results = {}
+            if args.discover:
+                results["discover"] = fetch_discovery(token)
+            if args.subscriptions:
+                results["subscriptions"] = fetch_subscriptions(token)
+            if args.inbox:
+                results["inbox"] = fetch_inbox(token)
+            if args.search:
+                results["search"] = fetch_search(args.search, token, stype=args.search_type)
+            return results
+
         try:
-            token = resolve_access_token(args)
-        except urllib.error.HTTPError as e:
-            eprint(f"✗ 续期接口 HTTP {e.code}：refresh token 已失效，重新登录抓一枚。")
+            results, token = with_token(args, run_account)
+        except RefreshFailed as e:
+            eprint(f"✗ {e}：refresh token 已失效，重新登录抓一枚。")
             sys.exit(1)
         if not token:
             eprint("✗ 该模式需要 token（--token-file / 环境变量 XYZ_REFRESH_TOKEN）。")
             sys.exit(1)
         if args.discover:
-            disc = fetch_discovery(token)
+            disc = results["discover"]
             p = os.path.join(out_root, "discover.md")
             open(p, "w").write(render_discovery_md(disc))
             n = sum(len(tl["episodes"]) for tl in disc["top_lists"]) \
                 + len(disc["editor_pick"]) + len(disc["for_you"])
             eprint(f"✓ 发现页 {n} 集 → {p}")
         if args.subscriptions:
-            subs = fetch_subscriptions(token)
+            subs = results["subscriptions"]
             p = os.path.join(out_root, "subscriptions.md")
             open(p, "w").write(render_subscriptions_md(subs))
             eprint(f"✓ 订阅 {len(subs)} 个 → {p}")
         if args.inbox:
-            items = fetch_inbox(token)
+            items = results["inbox"]
             p = os.path.join(out_root, "inbox.md")
             open(p, "w").write(render_inbox_md(items))
             eprint(f"✓ 订阅更新 {len(items)} 集 → {p}")
         if args.search:
-            items = fetch_search(args.search, token, stype=args.search_type)
+            items = results["search"]
             slug = re.sub(r"[^\w一-鿿]+", "-", args.search).strip("-")[:40]
             p = os.path.join(out_root, f"search-{slug}.md")
             open(p, "w").write(render_search_md(args.search, args.search_type, items))
@@ -788,23 +825,20 @@ def main():
         return
 
     try:
-        token = resolve_access_token(args)
+        segs, token = with_token(args, lambda t: fetch_transcript(eid, meta["media_id"], t))
+    except RefreshFailed as e:
+        eprint(f"✗ {e}：refresh token 已失效，重新登录网页版抓一枚。")
+        sys.exit(1)
     except urllib.error.HTTPError as e:
-        eprint(f"✗ 续期接口 HTTP {e.code}：refresh token 已失效，重新登录网页版抓一枚。")
+        eprint(f"✗ 逐字稿接口 HTTP {e.code}：{e.read()[:200]!r}")
+        eprint("  若为 401，强制续期后仍被拒；若为 403，检查 UA_APP 白名单。")
         sys.exit(1)
     if not token:
         eprint("! 未提供凭证（--token-file / --refresh-token / 环境变量 XYZ_REFRESH_TOKEN），"
                "跳过逐字稿，仅产出元信息。")
         eprint("✓ 完成：", outdir)
         return
-
-    eprint("→ 取逐字稿…")
-    try:
-        segs = fetch_transcript(eid, meta["media_id"], token)
-    except urllib.error.HTTPError as e:
-        eprint(f"✗ 逐字稿接口 HTTP {e.code}：{e.read()[:200]!r}")
-        eprint("  若为 401，access token 续期异常；若为 403，检查 UA_APP 白名单。")
-        sys.exit(1)
+    eprint("→ 已取逐字稿")
     json.dump(segs, open(os.path.join(outdir, "transcript.json"), "w"),
               ensure_ascii=False, indent=2)
     open(os.path.join(outdir, "transcript.md"), "w").write(

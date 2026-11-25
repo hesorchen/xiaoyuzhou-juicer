@@ -33,9 +33,10 @@ def stamp_seconds(value):
     return parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def fmt_duration(seconds):
+def fmt_minutes(seconds):
     seconds = int(seconds or 0)
-    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}min"
+    hours, minutes = seconds // 3600, seconds % 3600 // 60
+    return f"{hours} 小时 {minutes} 分钟" if hours else f"{minutes} 分钟"
 
 
 def load_archive_config(path):
@@ -68,50 +69,70 @@ def resolve_archive_dir(args, config):
     return None
 
 
+def episode_number(title):
+    """从原标题里取期号：S10E36 / 开头的 140. / E260｜ / No.56 / 结尾的 |E12。取不到返回空串。"""
+    match = re.search(r"S\d+E\d+", title, re.I)
+    if match:
+        return match.group(0).upper()
+    match = re.match(r"\s*([A-Za-z]*\.?\s*\d+[:：.]?)", title)
+    if match:
+        return safe_name(match.group(1), 20)
+    match = re.search(r"[|｜]\s*([A-Za-z]*\.?\d+)\s*$", title)
+    if match:
+        return safe_name(match.group(1), 20)
+    return ""
+
+
+def default_topic(title):
+    """没传 --topic 时的文件名主题：去掉期号，取第一个分句，避免期号重复、文件名过长。"""
+    text = re.sub(r"S\d+E\d+", "", title, flags=re.I)
+    text = re.sub(r"^\s*[A-Za-z]*\.?\s*\d+[:：.]?", "", text)
+    text = re.sub(r"[|｜]\s*[A-Za-z]*\.?\d+\s*$", "", text)
+    text = text.strip(" |｜-·—")
+    first = re.split(r"[，,：:？?！!｜|]", text)[0].strip()
+    return first or text or title
+
+
 def filename_context(meta, topic):
     pub = (meta.get("pub_date") or "")[:10] or dt.date.today().isoformat()
     title = meta.get("title") or "untitled"
-    episode = ""
-    match = re.match(r"\s*([A-Za-z]*\.?\s*\d+[:：.]?)", title)
-    if match:
-        episode = safe_name(match.group(1), 20)
     return {
         "date": pub,
         "podcast": safe_name(meta.get("podcast"), 30),
-        "episode": episode,
+        "episode": episode_number(title),
         "title": safe_name(title, 80),
-        "topic": safe_name(topic or title, 50),
+        "topic": safe_name(topic or default_topic(title), 30),
     }
 
 
-def timeline(meta):
+RATING = "<!-- TODO：⭐⭐⭐ 必听 / ⭐⭐ 选听 / ⭐ 可跳 -->"
+
+
+def chapter_table(meta):
+    """章节目录表：时间 | 章节 | 建议 | 讲了什么。普通 Markdown 表格，任何查看器都能渲染。"""
     chapters = meta.get("chapters") or []
-    selected = chapters
-    if len(chapters) > 12:
-        stride = max(2, (len(chapters) + 11) // 12)
-        selected = chapters[::stride]
-    lines = ["```mermaid", "timeline", f"    title {safe_name(meta.get('title'), 50)}"]
-    for chapter in selected:
-        title = chapter.get("title", "")[:12]
-        lines.append(f"    {chapter.get('ts', '')} : {title}")
-    lines.append("```")
+    lines = ["| 时间 | 章节 | 建议 | 讲了什么 |", "|------|------|------|----------|"]
+    if not chapters:
+        lines.append("| <!-- TODO：shownotes 没有带时间戳的章节，按逐字稿话题自行划分 --> | | | |")
+        return "\n".join(lines)
+    for chapter in chapters:
+        title = chapter.get("title", "").replace("|", "／")
+        lines.append(f"| {chapter.get('ts', '')} | {title} | {RATING} | <!-- TODO：一句话 --> |")
     return "\n".join(lines)
 
 
 def chapter_scaffold(meta):
     chapters = meta.get("chapters") or []
-    duration = int(meta.get("duration_sec") or 0)
     lines = []
+    if not chapters:
+        return "<!-- TODO：按章节目录表的划分写分章笔记，每章 3–5 条要点，句末带 [HH:MM:SS]。 -->\n"
     for index, chapter in enumerate(chapters):
         start = chapter.get("ts", "00:00")
         end = chapters[index + 1].get("ts") if index + 1 < len(chapters) else meta.get("duration_hms", "结束")
-        heading = f"### {index + 1}. {chapter.get('title', '')}（{start}–{end}）"
         lines.extend([
-            heading + "<!-- TODO: ⭐⭐⭐ 必听 / ⭐⭐ 选听 / ⭐ 可跳 -->",
+            f"### {index + 1}. {chapter.get('title', '')}（{start}–{end}）· {RATING}",
             "",
-            "- <!-- TODO：核心观点＋具体支撑；术语首次出现时给白话解释。 -->",
-            "",
-            f"> <!-- TODO：逐字稿原话；时间戳范围 {start}–{end}，节目总长 {duration}s。 -->",
+            f"- <!-- TODO：3–5 条要点，句末标 [HH:MM:SS]；时间范围 {start}–{end}。 -->",
             "",
         ])
     return "\n".join(lines)
@@ -123,10 +144,10 @@ def render_scaffold(meta, mode="full", comments_text=""):
     subscriptions = stats.get("podcast_subscriptions")
     subs = f"{subscriptions / 10000:.1f} 万" if subscriptions else "未知"
     age = snapshot.get("age_hours")
-    age_note = f"；发布约 {age:g} 小时后抓取" if isinstance(age, (int, float)) else ""
-    metadata_line = (
-        f"> 节目：{meta.get('podcast') or ''}（订阅 {subs}）｜"
-        f"时长 {meta.get('duration_hms') or ''}｜发布 {(meta.get('pub_date') or '')[:10]}"
+    age_note = f"；发布约 {age:.0f} 小时后抓取" if isinstance(age, (int, float)) else ""
+    source_line = (
+        f"> {meta.get('podcast') or ''} · {(meta.get('pub_date') or '')[:10]} · "
+        f"{fmt_minutes(meta.get('duration_sec'))} · [小宇宙]({meta.get('url') or ''})"
     )
     heat_line = (
         f"| 热度 | 播放 {stats.get('play_count')} · 收藏 {stats.get('favorite_count')} · "
@@ -134,42 +155,42 @@ def render_scaffold(meta, mode="full", comments_text=""):
     )
     header = [
         f"# {meta.get('title', '')}", "",
-        metadata_line,
-        f"> 链接：<{meta.get('url') or ''}>", "",
-        "## TL;DR", "", "<!-- TODO：严格三句话：谁、主线、最大信息增量。 -->", "",
+        source_line,
+        ">",
+        "> <!-- TODO：一句转写说明＋本文订正过的转写错误（错 → 对）。 -->", "",
+        "## 📌 内容概要", "", "<!-- TODO：一段话：嘉宾是谁、主线、最具体的信息。 -->", "",
     ]
     if mode == "transcript":
         return "\n".join(header + ["<!-- transcript 模式只归档逐字稿；无需生成摘要。 -->", ""])
     decision = [
-        "## 值不值得听 · 决策卡", "",
-        "| 维度 | 判断 |", "|------|------|",
-        f"| 时长投入 | {fmt_duration(meta.get('duration_sec'))}；<!-- TODO：倍速／⭐⭐⭐ 章节 --> |",
+        "## 🎧 要不要听", "",
+        "| 项目 | 情况 |", "|------|------|",
+        f"| 时长 | {fmt_minutes(meta.get('duration_sec'))}；<!-- TODO：正片起点、倍速、时间不够听哪几章 --> |",
         heat_line,
-        "| 评论区情绪 | <!-- TODO --> |", "| 最适合谁 | <!-- TODO --> |",
-        "| 一句话 | <!-- TODO：值得／可跳过 --> |", "",
+        "| 评论区 | <!-- TODO：条数、整体态度 --> |", "| 适合谁 | <!-- TODO --> |",
+        "| 结论 | <!-- TODO：✅ 值得听 / ➖ 可跳过 ＋理由 --> |", "",
+        "## 🗂️ 章节目录", "", chapter_table(meta), "",
     ]
     if mode == "quick":
         return "\n".join(header + decision + [
-            "## 推荐章节", "", "<!-- TODO：3–5 个章节＋理由。 -->", "",
-            "## 争议与存疑", "", "<!-- TODO -->", "",
+            "## ⚠️ 存疑和待核实", "", "<!-- TODO -->", "",
         ])
     body = decision + [
-        "## 听众怎么看", "", "<!-- TODO：风向、观点交叉表、聚类、热门原话；身份仅按接口明确字段。 -->", "",
+        "## 👤 嘉宾介绍", "", "<!-- TODO：联网查到的履历，每条带来源链接；与节目内容分开写。 -->", "",
+        "## 📝 分章笔记", "", chapter_scaffold(meta),
+        "## 💬 原话摘录", "", "<!-- TODO：10–20 条嘉宾原话，保留转写原文，带 [HH:MM:SS]。 -->", "",
+        "## 💡 可以借鉴的地方", "", "<!-- TODO：3–5 条可以直接用的做法或判断，句末带时间戳。 -->", "",
+        "## 🔗 提到的人和项目", "", "| 类型 | 名称 | 在节目里怎么提到 | 时间 |",
+        "|------|------|------------------|------|", "| <!-- TODO --> | | | |", "",
+        "## ⚠️ 存疑和待核实", "", "<!-- TODO：分清事实、嘉宾判断、主播转述与编者推断。 -->", "",
+        "## 🗣️ 评论区", "",
+        "<!-- TODO：概况一句；节目里的观点 | 评论区的反应 对照表（✅ 认同 / 🔥 有争议 / ❌ 质疑 / ➖ 没人讨论）；"
+        "热门原话 > 👍N　原话　——昵称（属地）。 -->", "",
     ]
     if comments_text:
         body.extend(["<!-- 评论源材料（完成后删除本注释块）", comments_text, "-->", ""])
-    body.extend([
-        "## 嘉宾背景卡（联网增强，与正片内容严格分区）", "", "<!-- TODO：每条带权威来源。 -->", "",
-        "## 章节时间轴", "", timeline(meta), "",
-        "## 章节摘要", "", chapter_scaffold(meta),
-        "## 金句", "", "<!-- TODO：5–10 条逐字稿原话＋精确时间戳。 -->", "",
-        "## 听完带走的 N 件事", "", "<!-- TODO：3–5 条可迁移启发。 -->", "",
-        "## 提到的人 / 书 / 论文 / 产品", "", "| 类型 | 名称 | 语境 | 时间戳 |",
-        "|------|------|------|--------|", "| <!-- TODO --> | | | |", "",
-        "## 争议与存疑", "", "<!-- TODO：区分事实、嘉宾判断与编者推断。 -->", "",
-    ])
     if mode == "deep":
-        body.extend(["> deep 模式：摘要完成后接 paper-reading-report 生成技术精读 HTML。", ""])
+        body.extend(["> deep 模式：摘要完成后再生成技术精读 HTML。", ""])
     return "\n".join(header + body)
 
 

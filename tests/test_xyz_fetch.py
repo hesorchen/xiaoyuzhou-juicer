@@ -27,6 +27,33 @@ class FetchHelpersTest(unittest.TestCase):
             [("00:01", "Intro"), ("00:02:03", "Deep dive")],
         )
 
+    def test_extract_chapters_supports_bracketed_stamps(self):
+        shownotes = "主要话题\n[00:00] 开场\n正文一段\n[09:46] AI 如何参与研发？\n【18:32】第三章\n"
+        self.assertEqual(
+            xyz_fetch.extract_chapters(shownotes),
+            [("00:00", "开场"), ("09:46", "AI 如何参与研发？"), ("18:32", "第三章")],
+        )
+
+    def test_with_token_refreshes_once_after_401(self):
+        calls = []
+
+        def fake_resolve(args, force_refresh=False):
+            calls.append(force_refresh)
+            return "fresh" if force_refresh else "stale"
+
+        def call(token):
+            if token == "stale":
+                raise xyz_fetch.urllib.error.HTTPError("u", 401, "Unauthorized", {}, None)
+            return "ok"
+
+        original = xyz_fetch.resolve_access_token
+        xyz_fetch.resolve_access_token = fake_resolve
+        try:
+            self.assertEqual(xyz_fetch.with_token(None, call), ("ok", "fresh"))
+        finally:
+            xyz_fetch.resolve_access_token = original
+        self.assertEqual(calls, [False, True])
+
     def test_snapshot_metrics_are_age_normalized(self):
         now = dt.datetime(2026, 7, 15, 12, tzinfo=dt.timezone.utc)
         result = xyz_fetch.snapshot_metrics("2026-07-15T10:00:00Z", 1000, 20, now)
